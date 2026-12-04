@@ -558,6 +558,12 @@ LDR_X_IMM_VAL    = 0xF9400000
 CBZ_X_MASK       = 0xFF000000
 CBZ_X_VAL        = 0xB4000000
 
+# MTK variant: STURH W1,[X29,#simm9], followed by CBZ.
+MTK_STURH_W1_X29_MASK = 0xFFE00FFF
+MTK_STURH_W1_X29_VAL  = 0x780003A1
+MTK_SHAPE_SCAN_WINDOW = 32
+MTK_AND_LOOKAHEAD    = 12
+
 SHAPE_SCAN_WINDOW = 18
 AND_STRH_MAX_GAP  = 3
 ADRP_LOOKBACK     = 4
@@ -568,48 +574,119 @@ def find_mode_change_fn_by_shape(ws, vaddr):
     match = None
     n_matches = 0
 
-    for p in range(n):
-        if ws[p] == SCS_SAVE_INSN:
-            prologue = p
-        elif ws[p] == BTI_C_INSN and p + 1 < n and ws[p + 1] == SCS_SAVE_INSN:
-            prologue = p + 1
-        else:
-            continue
+    # Locate SCS_SAVE using the sequence's native index implementation.
+    # This avoids iterating over every executable instruction in Python.
+    p = 0
+    while p < n:
+        try:
+            prologue = ws.index(SCS_SAVE_INSN, p)
+        except ValueError:
+            break
 
+        p = prologue + 1
+
+        # MTK may allocate its stack frame before SCS_SAVE.
+        fn_start = (
+            prologue - 1
+            if prologue > 0 and
+            (ws[prologue - 1] & 0xFF8003FF) == 0xD10003FF
+            else prologue
+        )
+
+        # Strategy 1: original Sony/Samsung fingerprint.
         win_hi = min(prologue + SHAPE_SCAN_WINDOW, n)
         and_idx = strh_idx = None
+
         for q in range(prologue, win_hi):
-            if and_idx is None and (ws[q] & AND_X1_FFFF_MASK) == AND_X1_FFFF_VAL:
+            if and_idx is None and \
+                    (ws[q] & AND_X1_FFFF_MASK) == AND_X1_FFFF_VAL:
                 and_idx = q
-            if strh_idx is None and (ws[q] & STRH_W1_SP_MASK) == STRH_W1_SP_VAL:
+
+            if strh_idx is None and \
+                    (ws[q] & STRH_W1_SP_MASK) == STRH_W1_SP_VAL:
                 strh_idx = q
-        if and_idx is None or strh_idx is None:
-            continue
-        if not (0 <= strh_idx - and_idx <= AND_STRH_MAX_GAP):
-            continue
 
-        adrp_lo = max(0, and_idx - ADRP_LOOKBACK)
-        has_adrp_ldr = any(
-            (ws[a] & ADRP_MASK) == ADRP_VAL and (ws[a + 1] & LDR_X_IMM_MASK) == LDR_X_IMM_VAL
-            for a in range(adrp_lo, and_idx)
-        )
-        if not has_adrp_ldr:
-            continue
+        standard_match = False
 
-        cbz_hi = min(strh_idx + 1 + CBZ_LOOKAHEAD, n)
-        has_cbz = any((ws[c] & CBZ_X_MASK) == CBZ_X_VAL for c in range(strh_idx, cbz_hi))
-        if not has_cbz:
+        if and_idx is not None and strh_idx is not None:
+            gap = strh_idx - and_idx
+
+            if 0 <= gap <= AND_STRH_MAX_GAP:
+                adrp_lo = max(0, and_idx - ADRP_LOOKBACK)
+
+                has_adrp_ldr = any(
+                    (ws[a] & ADRP_MASK) == ADRP_VAL and
+                    (ws[a + 1] & LDR_X_IMM_MASK) == LDR_X_IMM_VAL
+                    for a in range(adrp_lo, and_idx)
+                )
+
+                if has_adrp_ldr:
+                    cbz_hi = min(
+                        strh_idx + 1 + CBZ_LOOKAHEAD, n
+                    )
+
+                    standard_match = any(
+                        (ws[c] & CBZ_X_MASK) == CBZ_X_VAL
+                        for c in range(strh_idx, cbz_hi)
+                    )
+
+        # Strategy 2: MTK fingerprint.
+        mtk_match = False
+
+        if not standard_match:
+            mtk_hi = min(prologue + MTK_SHAPE_SCAN_WINDOW, n)
+
+            for st in range(prologue + 2, mtk_hi - 1):
+                if (ws[st] & MTK_STURH_W1_X29_MASK) != \
+                        MTK_STURH_W1_X29_VAL:
+                    continue
+
+                adrp_idx = st - 2
+                ldr_idx = st - 1
+                cbz_idx = st + 1
+
+                if (ws[adrp_idx] & ADRP_MASK) != ADRP_VAL:
+                    continue
+
+                if (ws[ldr_idx] & LDR_X_IMM_MASK) != LDR_X_IMM_VAL:
+                    continue
+
+                if (ws[cbz_idx] & CBZ_X_MASK) != CBZ_X_VAL:
+                    continue
+
+                adrp_rd = ws[adrp_idx] & 0x1F
+                ldr_rn = (ws[ldr_idx] >> 5) & 0x1F
+                ldr_rt = ws[ldr_idx] & 0x1F
+                cbz_rt = ws[cbz_idx] & 0x1F
+
+                if adrp_rd != ldr_rn or ldr_rt != cbz_rt:
+                    continue
+
+                and_hi = min(
+                    st + 2 + MTK_AND_LOOKAHEAD, mtk_hi
+                )
+
+                has_and = any(
+                    (ws[a] & AND_X1_FFFF_MASK) == AND_X1_FFFF_VAL
+                    for a in range(st + 2, and_hi)
+                )
+
+                if has_and:
+                    mtk_match = True
+                    break
+
+        if not standard_match and not mtk_match:
             continue
 
         if match is None:
-            match, n_matches = prologue, 1
-        elif prologue != match:
+            match, n_matches = fn_start, 1
+        elif fn_start != match:
             n_matches += 1
 
     if n_matches != 1:
         return None
-    return vaddr + match * 4
 
+    return vaddr + match * 4
 # ── Main ─────────────────────────────────────────────────────────────────────
 
 def verify(path):
@@ -669,15 +746,17 @@ def verify(path):
         ok = False
 
     # Hook 3
-    mc_va = find_mode_change_fn(ws, vaddr)
-    if mc_va is not None:
-        print(f"  Hook 3 (Mode-Change): fn=0x{mc_va:08x}  ✅")
-    elif (mc_shape_va := find_mode_change_fn_by_shape(ws, vaddr)) is not None:
-        print(f"  Hook 3 (Mode-Change): generic scanner found nothing, but shape scan"
-              f"  ✅  (mode_change_shape_scan.c, fn=0x{mc_shape_va:08x})")
+    # Prefer the callee-shape scanner. Use caller scanning as fallback.
+    mc_shape_va = find_mode_change_fn_by_shape(ws, vaddr)
+    if mc_shape_va is not None:
+        print(f"  Hook 3 (Mode-Change): shape scan fn=0x{mc_shape_va:08x}  ✅")
     else:
-        print(f"  Hook 3 (Mode-Change): NOT FOUND  ❌")
-        ok = False
+        mc_va = find_mode_change_fn(ws, vaddr)
+        if mc_va is not None:
+            print(f"  Hook 3 (Mode-Change): fn=0x{mc_va:08x}  ✅")
+        else:
+            print(f"  Hook 3 (Mode-Change): NOT FOUND  ❌")
+            ok = False
 
     return ok
 

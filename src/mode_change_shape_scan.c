@@ -67,6 +67,12 @@
 #define CBZ_X_MASK 0xFF000000u
 #define CBZ_X_VAL  0xB4000000u
 
+/* MTK variant: STURH W1,[X29,#simm9], followed by CBZ. */
+#define MTK_STURH_W1_X29_MASK 0xFFE00FFFu
+#define MTK_STURH_W1_X29_VAL  0x780003A1u
+#define MTK_SHAPE_SCAN_WINDOW 32u
+#define MTK_AND_LOOKAHEAD    12u
+
 #define SHAPE_SCAN_WINDOW 18u  /* words after prologue the AND/STRH pair must fall within */
 #define AND_STRH_MAX_GAP   3u  /* max instructions between the AND and the STRH */
 #define ADRP_LOOKBACK       4u /* how far before the AND to look for ADRP+LDR */
@@ -96,64 +102,178 @@ static uint8_t *find_mode_change_fn_by_shape(const char *libname)
 
     for (uint32_t *p = exec; p < end; p++) {
         uint32_t *prologue = NULL;
+
         if (*p == SCS_SAVE) {
             prologue = p;
-        } else if (*p == BTI_C_INSN && p + 1 < end && *(p + 1) == SCS_SAVE) {
+        } else if (*p == BTI_C_INSN && p + 1 < end &&
+                   *(p + 1) == SCS_SAVE) {
             prologue = p + 1;
         } else {
             continue;
         }
 
+        /*
+         * Strategy 1: original fingerprint used by Sony/Samsung
+         * and other previously supported Bluetooth stacks.
+         */
         uint32_t *win_hi = prologue + SHAPE_SCAN_WINDOW;
         if (win_hi > end) win_hi = end;
 
-        uint32_t *and_insn = NULL, *strh_insn = NULL;
-        for (uint32_t *q = prologue; q < win_hi; q++) {
-            if (!and_insn && (*q & AND_X1_FFFF_MASK) == AND_X1_FFFF_VAL) and_insn = q;
-            if (!strh_insn && (*q & STRH_W1_SP_MASK) == STRH_W1_SP_VAL) strh_insn = q;
-        }
-        if (!and_insn || !strh_insn) continue;
-        long gap = strh_insn - and_insn;
-        if (gap < 0 || gap > (long)AND_STRH_MAX_GAP) continue;
+        uint32_t *and_insn = NULL;
+        uint32_t *strh_insn = NULL;
 
-        uint32_t *adrp_lo = and_insn - ADRP_LOOKBACK;
-        if (adrp_lo < exec) adrp_lo = exec;
-        int has_adrp_ldr = 0;
-        for (uint32_t *a = adrp_lo; a < and_insn; a++) {
-            if ((*a & ADRP_MASK) != ADRP_VAL) continue;
-            if ((*(a + 1) & LDR_X_IMM_MASK) == LDR_X_IMM_VAL) {
-                has_adrp_ldr = 1;
-                break;
+        for (uint32_t *q = prologue; q < win_hi; q++) {
+            if (!and_insn &&
+                (*q & AND_X1_FFFF_MASK) == AND_X1_FFFF_VAL)
+                and_insn = q;
+
+            if (!strh_insn &&
+                (*q & STRH_W1_SP_MASK) == STRH_W1_SP_VAL)
+                strh_insn = q;
+        }
+
+        int standard_match = 0;
+
+        if (and_insn && strh_insn) {
+            long gap = strh_insn - and_insn;
+
+            if (gap >= 0 && gap <= (long)AND_STRH_MAX_GAP) {
+                uint32_t *adrp_lo = and_insn - ADRP_LOOKBACK;
+                if (adrp_lo < exec) adrp_lo = exec;
+
+                int has_adrp_ldr = 0;
+
+                for (uint32_t *a = adrp_lo; a < and_insn; a++) {
+                    if ((*a & ADRP_MASK) != ADRP_VAL)
+                        continue;
+
+                    if ((*(a + 1) & LDR_X_IMM_MASK) == LDR_X_IMM_VAL) {
+                        has_adrp_ldr = 1;
+                        break;
+                    }
+                }
+
+                if (has_adrp_ldr) {
+                    uint32_t *cbz_hi =
+                        strh_insn + 1 + CBZ_LOOKAHEAD;
+
+                    if (cbz_hi > end) cbz_hi = end;
+
+                    for (uint32_t *c = strh_insn; c < cbz_hi; c++) {
+                        if ((*c & CBZ_X_MASK) == CBZ_X_VAL) {
+                            standard_match = 1;
+                            break;
+                        }
+                    }
+                }
             }
         }
-        if (!has_adrp_ldr) continue;
 
-        uint32_t *cbz_hi = strh_insn + 1 + CBZ_LOOKAHEAD;
-        if (cbz_hi > end) cbz_hi = end;
-        int has_cbz = 0;
-        for (uint32_t *c = strh_insn; c < cbz_hi; c++) {
-            if ((*c & CBZ_X_MASK) == CBZ_X_VAL) { has_cbz = 1; break; }
+        /*
+         * Strategy 2: MTK fingerprint observed in the supplied
+         * libbluetooth_jni_orig.so:
+         *
+         *   ADRP  Xn, ...
+         *   LDR   Xt, [Xn, #imm]
+         *   STURH W1, [X29, #simm9]
+         *   CBZ   Xt, ...
+         *   ...
+         *   AND   Xd, X1, #0xffff
+         *
+         * Register relationships are checked to reduce false positives.
+         */
+        int mtk_match = 0;
+
+        if (!standard_match) {
+            size_t words_left = (size_t)(end - prologue);
+            size_t scan_words = words_left < MTK_SHAPE_SCAN_WINDOW
+                              ? words_left : MTK_SHAPE_SCAN_WINDOW;
+
+            uint32_t *mtk_hi = prologue + scan_words;
+
+            for (uint32_t *st = prologue; st < mtk_hi; st++) {
+                if ((st - prologue) < 2 || st + 1 >= mtk_hi)
+                    continue;
+
+                if ((*st & MTK_STURH_W1_X29_MASK) !=
+                    MTK_STURH_W1_X29_VAL)
+                    continue;
+
+                uint32_t *adrp = st - 2;
+                uint32_t *ldr = st - 1;
+                uint32_t *cbz = st + 1;
+
+                if ((*adrp & ADRP_MASK) != ADRP_VAL)
+                    continue;
+
+                if ((*ldr & LDR_X_IMM_MASK) != LDR_X_IMM_VAL)
+                    continue;
+
+                if ((*cbz & CBZ_X_MASK) != CBZ_X_VAL)
+                    continue;
+
+                uint32_t adrp_rd = *adrp & 0x1Fu;
+                uint32_t ldr_rn  = (*ldr >> 5) & 0x1Fu;
+                uint32_t ldr_rt  = *ldr & 0x1Fu;
+                uint32_t cbz_rt  = *cbz & 0x1Fu;
+
+                if (adrp_rd != ldr_rn || ldr_rt != cbz_rt)
+                    continue;
+
+                size_t and_count = (size_t)(mtk_hi - (st + 2));
+                if (and_count > MTK_AND_LOOKAHEAD)
+                    and_count = MTK_AND_LOOKAHEAD;
+
+                for (size_t k = 0; k < and_count; k++) {
+                    uint32_t *a = st + 2 + k;
+
+                    if ((*a & AND_X1_FFFF_MASK) == AND_X1_FFFF_VAL) {
+                        mtk_match = 1;
+                        break;
+                    }
+                }
+
+                if (mtk_match)
+                    break;
+            }
         }
-        if (!has_cbz) continue;
 
-        uint8_t *cand = (uint8_t *)prologue;
+        if (!standard_match && !mtk_match)
+            continue;
+
+        /*
+         * MTK may allocate the stack frame before SCS_SAVE.
+         * Hook the real function entry so the trampoline preserves
+         * the complete original prologue.
+         */
+        uint32_t *fn_start = prologue;
+
+        if (prologue > exec &&
+            ((*(prologue - 1) & 0xFF8003FFu) == 0xD10003FFu)) {
+            fn_start = prologue - 1;
+        }
+
+        uint8_t *cand = (uint8_t *)fn_start;
+
         if (!match) {
             match = cand;
             n_matches = 1;
         } else if (cand != match) {
             n_matches++;
-            LOGI("find_mode_change_fn_by_shape: additional candidate @ %p (ambiguous)", (void *)cand);
+            LOGI("find_mode_change_fn_by_shape: additional candidate @ %p (ambiguous)",
+                 (void *)cand);
         }
     }
 
     if (n_matches != 1) {
         if (n_matches > 1)
-            LOGE("find_mode_change_fn_by_shape: %d ambiguous candidates, refusing to guess", n_matches);
+            LOGE("find_mode_change_fn_by_shape: %d ambiguous candidates, refusing to guess",
+                 n_matches);
         return NULL;
     }
+
     return match;
 }
-
 int install_mode_change_hook_shape_scan(const char *libname)
 {
     uint8_t *fn = find_mode_change_fn_by_shape(libname);

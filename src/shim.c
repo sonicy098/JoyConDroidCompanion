@@ -386,13 +386,38 @@ static const char *find_orig_lib(void)
  * longer match the scanner's pattern, and callers stop invoking the
  * corresponding install_*_hook once its counter is nonzero.
  */
+/*
+ * Hook 2 strategy order:
+ * 1. Original caller scanner.
+ * 2. Existing setter-shape scanner.
+ * 3. Exported MTK setter with dynamically discovered pairing state.
+ */
+static int install_bond_hooks_for_lib(const char *libname)
+{
+    int n = install_bond_hook(libname);
+
+    if (!n)
+        n = install_bond_hook_setter_scan(libname);
+
+    if (!n) {
+        uint8_t *setter = (uint8_t *)find_exported_sym(
+            libname, "_Z21btm_set_bond_type_devRK10RawAddressN16tBTM_SEC_DEV_REC14tBTM_BOND_TYPEE");
+
+        if (setter) {
+            LOGI("install_hooks: exported MTK bond setter found @ %p in %s",
+                 (void *)setter, libname);
+            n = install_bond_hook_mtk(libname, setter);
+        }
+    }
+
+    return n;
+}
+
 static void try_install_hooks(const char *orig_lib, int *n_cod, int *n_bond, int *n_mode)
 {
     if (!*n_cod)  *n_cod  = install_cod_hook(orig_lib);
-    if (!*n_bond) {
-        *n_bond = install_bond_hook(orig_lib);
-        if (!*n_bond) *n_bond = install_bond_hook_setter_scan(orig_lib);
-    }
+    if (!*n_bond)
+        *n_bond = install_bond_hooks_for_lib(orig_lib);
     if (!*n_mode) {
         *n_mode = install_mode_change_hook(orig_lib);
         if (!*n_mode) *n_mode = install_mode_change_hook_shape_scan(orig_lib);
@@ -405,8 +430,7 @@ static void try_install_hooks(const char *orig_lib, int *n_cod, int *n_bond, int
             if (*n_cod) LOGI("install_hooks: CoD target found in fallback lib %s", lib);
         }
         if (!*n_bond) {
-            *n_bond = install_bond_hook(lib);
-            if (!*n_bond) *n_bond = install_bond_hook_setter_scan(lib);
+            *n_bond = install_bond_hooks_for_lib(lib);
             if (*n_bond) LOGI("install_hooks: Bond target found in fallback lib %s", lib);
         }
         if (!*n_mode) {

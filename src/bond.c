@@ -35,6 +35,7 @@
  */
 
 #include "shim.h"
+#include <stdio.h>
 
 /*
  * LDRB wT,[xN,#imm] unsigned-offset: bits[31:22] = 0011 1001 01.
@@ -268,5 +269,296 @@ int install_bond_hook(const char *libname)
         LOGE("install_bond_hook: failed to install hook @ %p", (void *)fn);
         return 0;
     }
+    return 1;
+}
+
+
+/* ── MTK strategy: exported setter + caller pairing-state discovery ── */
+
+/*
+ * MTK exports btm_set_bond_type_dev with this ABI:
+ *   bool(const RawAddress&, tBTM_SEC_DEV_REC::tBTM_BOND_TYPE)
+ *
+ * uint32_t is ABI-compatible with its AArch64 w0 return register.
+ */
+typedef uint32_t (*mtk_bond_setter_fn_t)(const void *, uint32_t);
+
+static mtk_bond_setter_fn_t g_orig_mtk_bond_stub;
+static volatile uint8_t *g_mtk_pairing_bond_type;
+
+static int mtk_addr_has_perm(uintptr_t addr, int write_access)
+{
+    FILE *f = fopen("/proc/self/maps", "r");
+    if (!f) return 0;
+
+    char line[512];
+    unsigned long lo, hi;
+    char perms[5];
+    int found = 0;
+
+    while (fgets(line, sizeof(line), f)) {
+        if (sscanf(line, "%lx-%lx %4s", &lo, &hi, perms) != 3)
+            continue;
+
+        if (addr >= (uintptr_t)lo && addr < (uintptr_t)hi &&
+            perms[0] == 'r' && (!write_access || perms[1] == 'w')) {
+            found = 1;
+            break;
+        }
+    }
+
+    fclose(f);
+    return found;
+}
+
+static uintptr_t mtk_decode_adrp_page(const uint32_t *p)
+{
+    uint32_t w = *p;
+
+    int64_t imm21 =
+        ((int64_t)((w >> 5) & 0x7ffffu) << 2) |
+        ((w >> 29) & 0x3u);
+
+    if (imm21 & (1LL << 20))
+        imm21 -= (1LL << 21);
+
+    intptr_t pc_page = (intptr_t)((uintptr_t)p & ~(uintptr_t)0xfff);
+    return (uintptr_t)(pc_page + imm21 * 4096);
+}
+
+static uintptr_t mtk_decode_bl_target(const uint32_t *p)
+{
+    uint32_t imm = *p & 0x03ffffffu;
+    int32_t imm26 = (int32_t)imm;
+
+    if (imm26 & (1 << 25))
+        imm26 -= (1 << 26);
+
+    return (uintptr_t)p + (intptr_t)imm26 * 4;
+}
+
+/*
+ * Find the PLT stub whose GOT slot currently resolves to `setter`.
+ *
+ * Expected AArch64 PLT form:
+ *   ADRP X16, GOT_page
+ *   LDR  X17, [X16, #offset]
+ *   ADD  X16, X16, #offset
+ *   BR   X17
+ */
+static uint32_t *mtk_find_setter_plt(
+    uint32_t *exec, uint32_t *end, uint8_t *setter)
+{
+    uint32_t *match = NULL;
+
+    for (uint32_t *p = exec; p + 3 < end; p++) {
+        if ((p[0] & 0x9f00001fu) != 0x90000010u)
+            continue; /* ADRP X16 */
+
+        if ((p[1] & 0xffc003ffu) != 0xf9400211u)
+            continue; /* LDR X17,[X16,#imm] */
+
+        if ((p[2] & 0xffc003ffu) != 0x91000210u)
+            continue; /* ADD X16,X16,#imm */
+
+        if (p[3] != 0xd61f0220u)
+            continue; /* BR X17 */
+
+        uint32_t ldr_imm = (p[1] >> 10) & 0xfffu;
+        uint32_t add_imm = (p[2] >> 10) & 0xfffu;
+
+        if (add_imm != ldr_imm * 8u)
+            continue;
+
+        uintptr_t got = mtk_decode_adrp_page(p) +
+                        (uintptr_t)ldr_imm * 8u;
+
+        if (!mtk_addr_has_perm(got, 0))
+            continue;
+
+        uintptr_t resolved = *(volatile uintptr_t *)got;
+
+        if (resolved != (uintptr_t)setter)
+            continue;
+
+        if (match && match != p) {
+            LOGE("MTK Bond: multiple PLT entries resolve to setter");
+            return NULL;
+        }
+
+        match = p;
+    }
+
+    return match;
+}
+
+/*
+ * Discover the pairing-state byte from the caller:
+ *
+ *   ADRP Xn, state_page
+ *   ...
+ *   ADD  Xn, Xn, #state_offset
+ *   STRB W1, [Xn]
+ *   BL   btm_set_bond_type_dev@plt
+ *
+ * The ADRP is allowed to have an intervening instruction because the
+ * observed MTK caller moves X0 between ADRP and ADD.
+ */
+static volatile uint8_t *mtk_find_pairing_bond_type(
+    const char *libname, uint8_t *setter)
+{
+    size_t exec_size = 0;
+    uint32_t *exec = (uint32_t *)get_lib_exec_range(libname, &exec_size);
+    if (!exec) return NULL;
+
+    uint32_t *end = (uint32_t *)((uint8_t *)exec + exec_size);
+
+    uint32_t *plt = mtk_find_setter_plt(exec, end, setter);
+    if (!plt) {
+        LOGE("MTK Bond: setter PLT entry not found");
+        return NULL;
+    }
+
+    uintptr_t state_match = 0;
+    int n_matches = 0;
+
+    for (uint32_t *call = exec + 3; call < end; call++) {
+        if ((*call & 0xfc000000u) != 0x94000000u)
+            continue; /* BL */
+
+        if (mtk_decode_bl_target(call) != (uintptr_t)plt)
+            continue;
+
+        uint32_t *store = call - 1;
+        uint32_t *add = call - 2;
+
+        /*
+         * STRB W1,[Xn,#0]
+         * opcode + Rt fixed; Rn is decoded below.
+         */
+        if ((*store & 0xffc0001fu) != 0x39000001u)
+            continue;
+
+        if (((*store >> 10) & 0xfffu) != 0)
+            continue;
+
+        uint32_t base = (*store >> 5) & 0x1fu;
+
+        /*
+         * ADD Xn,Xn,#imm12 (or shifted immediate), with Rd=Rn=base.
+         */
+        if ((*add & 0xffc00000u) != 0x91000000u)
+            continue;
+
+        if ((*add & 0x1fu) != base ||
+            ((*add >> 5) & 0x1fu) != base)
+            continue;
+
+        uint32_t *adrp = NULL;
+
+        /* Search a few instructions backward for ADRP Xbase. */
+        for (int back = 3; back <= 8; back++) {
+            if (call < exec + back)
+                break;
+
+            uint32_t *a = call - back;
+
+            if ((*a & 0x9f00001fu) ==
+                (0x90000000u | base)) {
+                adrp = a;
+                break;
+            }
+        }
+
+        if (!adrp)
+            continue;
+
+        uint32_t add_imm = (*add >> 10) & 0xfffu;
+        if (*add & (1u << 22))
+            add_imm <<= 12;
+
+        uintptr_t candidate =
+            mtk_decode_adrp_page(adrp) + add_imm;
+
+        if (!mtk_addr_has_perm(candidate, 1)) {
+            LOGI("MTK Bond: candidate state %p is not writable",
+                 (void *)candidate);
+            continue;
+        }
+
+        if (!state_match) {
+            state_match = candidate;
+            n_matches = 1;
+        } else if (state_match != candidate) {
+            LOGE("MTK Bond: ambiguous pairing-state addresses");
+            return NULL;
+        }
+    }
+
+    if (n_matches != 1) {
+        LOGE("MTK Bond: pairing-state byte not uniquely identified");
+        return NULL;
+    }
+
+    LOGI("MTK Bond: pairing-state byte discovered @ %p",
+         (void *)state_match);
+
+    return (volatile uint8_t *)state_match;
+}
+
+static uint32_t hook_bond_mtk(
+    const void *bd_addr, uint32_t bond_type)
+{
+    if (bond_type == BOND_TYPE_TEMPORARY) {
+        LOGI("hook_bond_mtk: TEMPORARY -> PERSISTENT");
+
+        /*
+         * The MTK caller stores the incoming type in its global pairing
+         * state immediately before calling this setter. Update that byte
+         * as well as the setter argument.
+         */
+        if (g_mtk_pairing_bond_type) {
+            *g_mtk_pairing_bond_type =
+                (uint8_t)BOND_TYPE_PERSISTENT;
+        } else {
+            LOGE("hook_bond_mtk: pairing-state pointer unavailable");
+        }
+
+        bond_type = BOND_TYPE_PERSISTENT;
+    }
+
+    return g_orig_mtk_bond_stub
+        ? g_orig_mtk_bond_stub(bd_addr, bond_type)
+        : 0;
+}
+
+int install_bond_hook_mtk(const char *libname, uint8_t *fn)
+{
+    if (!fn) return 0;
+
+    if (*(uint32_t *)fn != SCS_SAVE_INSN) {
+        LOGE("MTK Bond: exported setter has unexpected prologue @ %p",
+             (void *)fn);
+        return 0;
+    }
+
+    volatile uint8_t *state =
+        mtk_find_pairing_bond_type(libname, fn);
+
+    if (!state) {
+        LOGE("MTK Bond: refusing partial hook without pairing-state location");
+        return 0;
+    }
+
+    g_mtk_pairing_bond_type = state;
+
+    if (install_hook(fn, (void *)hook_bond_mtk,
+                     (void **)&g_orig_mtk_bond_stub) != 0) {
+        g_mtk_pairing_bond_type = NULL;
+        LOGE("MTK Bond: failed to install exported setter hook");
+        return 0;
+    }
+
+    LOGI("MTK Bond: exported setter hooked @ %p", (void *)fn);
     return 1;
 }
