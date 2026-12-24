@@ -6,13 +6,15 @@
  * DT_NEEDED: libbluetooth*_orig.so (SONAME patched to .sx) loads the real
  * library alongside and provides libc symbols transitively.
  *
- * Four inline trampoline hooks (see cod.c, bond.c, mode_change.c,
- * power_mode.c):
+ * Five inline trampoline hooks (see cod.c, bond.c, mode_change.c,
+ * power_mode.c, role_switch.c):
  *   cod.c         — btsnd_hcic_write_dev_class  forces CoD to 0x002508
  *   bond.c        — btm_set_bond_type_dev       forces BOND_TYPE_PERSISTENT
  *   mode_change.c — btm_pm_proc_mode_change     observes link mode, publishes
  *                   to /dev/btlinkmode (never alters behavior)
  *   power_mode.c  — BTM_SetPowerMode            observes PM requests/results
+ *                   (never alters arguments or return values)
+ *   role_switch.c — BTM_SwitchRoleToCentral      observes role requests/results
  *                   (never alters arguments or return values)
  *
  * SELinux requirements (sepolicy.rule):
@@ -428,12 +430,25 @@ static int install_power_mode_hook_for_lib(const char *libname)
     return install_power_mode_hook(fn);
 }
 
+static int install_role_switch_hook_for_lib(const char *libname)
+{
+    static const char symbol[] =
+        "_Z23BTM_SwitchRoleToCentralRK10RawAddress";
+    uint8_t *fn = (uint8_t *)find_exported_sym(libname, symbol);
+    if (!fn) return 0;
+
+    LOGI("install_hooks: BTM_SwitchRoleToCentral symbol found @ %p in %s",
+         (void *)fn, libname);
+    return install_role_switch_hook(fn);
+}
+
 static void try_install_hooks(
     const char *orig_lib,
     int *n_cod,
     int *n_bond,
     int *n_mode,
-    int *n_power)
+    int *n_power,
+    int *n_role)
 {
     if (!*n_cod)  *n_cod  = install_cod_hook(orig_lib);
     if (!*n_bond)
@@ -444,10 +459,12 @@ static void try_install_hooks(
     }
     if (!*n_power)
         *n_power = install_power_mode_hook_for_lib(orig_lib);
+    if (!*n_role)
+        *n_role = install_role_switch_hook_for_lib(orig_lib);
 
     for (int i = 0;
          PLAIN_LIB_CANDIDATES[i] &&
-         (!*n_cod || !*n_bond || !*n_mode || !*n_power);
+         (!*n_cod || !*n_bond || !*n_mode || !*n_power || !*n_role);
          i++) {
         const char *lib = PLAIN_LIB_CANDIDATES[i];
         if (!*n_cod) {
@@ -467,6 +484,11 @@ static void try_install_hooks(
             *n_power = install_power_mode_hook_for_lib(lib);
             if (*n_power)
                 LOGI("install_hooks: BTM_SetPowerMode target found in fallback lib %s", lib);
+        }
+        if (!*n_role) {
+            *n_role = install_role_switch_hook_for_lib(lib);
+            if (*n_role)
+                LOGI("install_hooks: BTM_SwitchRoleToCentral target found in fallback lib %s", lib);
         }
     }
 }
@@ -489,6 +511,7 @@ typedef struct {
     int n_bond;
     int n_mode;
     int n_power;
+    int n_role;
 } hook_retry_ctx_t;
 
 static void *hook_retry_thread(void *arg)
@@ -496,31 +519,33 @@ static void *hook_retry_thread(void *arg)
     hook_retry_ctx_t *ctx = (hook_retry_ctx_t *)arg;
     for (int attempt = 1;
          attempt <= HOOK_RETRY_MAX_ATTEMPTS &&
-         (!ctx->n_cod || !ctx->n_bond || !ctx->n_mode || !ctx->n_power);
+         (!ctx->n_cod || !ctx->n_bond || !ctx->n_mode || !ctx->n_power || !ctx->n_role);
          attempt++) {
         usleep(HOOK_RETRY_INTERVAL_US);
         try_install_hooks(ctx->orig_lib, &ctx->n_cod, &ctx->n_bond,
-                         &ctx->n_mode, &ctx->n_power);
+                         &ctx->n_mode, &ctx->n_power, &ctx->n_role);
     }
     if (!ctx->n_cod)  LOGE("install_hooks: CoD target not found after retry — giving up");
     if (!ctx->n_bond) LOGE("install_hooks: Bond target not found after retry — giving up");
     if (!ctx->n_mode) LOGE("install_hooks: Mode-Change target not found after retry — giving up");
     if (!ctx->n_power)
         LOGE("install_hooks: BTM_SetPowerMode target not found after retry — giving up");
+    if (!ctx->n_role)
+        LOGE("install_hooks: BTM_SwitchRoleToCentral target not found after retry — giving up");
     free(ctx);
     return NULL;
 }
 
 static void install_hooks(const char *orig_lib)
 {
-    int n_cod = 0, n_bond = 0, n_mode = 0, n_power = 0;
-    try_install_hooks(orig_lib, &n_cod, &n_bond, &n_mode, &n_power);
+    int n_cod = 0, n_bond = 0, n_mode = 0, n_power = 0, n_role = 0;
+    try_install_hooks(orig_lib, &n_cod, &n_bond, &n_mode, &n_power, &n_role);
 
-    if (n_cod && n_bond && n_mode && n_power) return;
+    if (n_cod && n_bond && n_mode && n_power && n_role) return;
 
     LOGI("install_hooks: target(s) not yet mapped "
-         "(cod=%d bond=%d mode=%d power=%d), retrying in background",
-         n_cod, n_bond, n_mode, n_power);
+         "(cod=%d bond=%d mode=%d power=%d role=%d), retrying in background",
+         n_cod, n_bond, n_mode, n_power, n_role);
 
     hook_retry_ctx_t *ctx = malloc(sizeof(*ctx));
     if (!ctx) { LOGE("install_hooks: malloc failed"); return; }
@@ -529,6 +554,7 @@ static void install_hooks(const char *orig_lib)
     ctx->n_bond = n_bond;
     ctx->n_mode = n_mode;
     ctx->n_power = n_power;
+    ctx->n_role = n_role;
 
     pthread_t t;
     if (pthread_create(&t, NULL, hook_retry_thread, ctx) != 0) {
