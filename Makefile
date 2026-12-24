@@ -29,7 +29,7 @@ ZIP     = $(BUILD)/JoyConDroidCompanion.zip
 
 # --- Shim -----------------------------------------------------------------
 SHIM_SRCS = src/shim.c src/cod.c src/bond.c src/bond_setter_scan.c src/btaddr.c \
-            src/mode_change.c src/mode_change_shape_scan.c
+            src/mode_change.c src/mode_change_shape_scan.c src/power_mode.c
 # One variant per replaced library SONAME: libbluetooth_jni.so (APEX and
 # non-APEX /system), libbluetooth_qti.so, libbluetooth_qti_jni.so (split-stack).
 SHIMS     = $(BUILD)/libbluetooth_jni_shim.so \

@@ -72,6 +72,7 @@ int  install_bond_hook(const char *libname);
 int  install_bond_hook_setter_scan(const char *libname);
 int  install_mode_change_hook(const char *libname);
 int  install_mode_change_hook_shape_scan(const char *libname);
+int  install_power_mode_hook(uint8_t *fn);
 
 void btaddr_init(JNIEnv *env);
 void on_stack_ready(void);
