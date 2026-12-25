@@ -317,6 +317,126 @@ int install_hook(uint8_t *fn, void *hook_fn, void **orig_stub_out)
     return 0;
 }
 
+/* ── MediaTek Sniff-decision diagnostics (observational only) ──
+ *
+ * bta_dm_find_peer_device() checks these predicates before calling
+ * bta_dm_pm_sniff(). Keep both original return values and arguments intact:
+ *   BTM_is_sniff_allowed_for(peer)
+ *   interop_mtk_match_addr_name("MtkPmDoNotEnterSniff", peer)
+ *
+ * The original trampoline is published before patch_fn() writes the branch,
+ * so a concurrent first call cannot observe a patched entry with a NULL stub.
+ */
+typedef int (*sniff_allowed_fn_t)(const void *);
+typedef int (*interop_addr_name_fn_t)(const char *, const void *);
+
+static sniff_allowed_fn_t g_orig_sniff_allowed;
+static interop_addr_name_fn_t g_orig_interop_addr_name;
+static int g_sniff_allowed_hooked;
+static int g_interop_addr_name_hooked;
+
+static void sniff_diag_format_addr(const void *addr, char out[18])
+{
+    if (!addr) {
+        snprintf(out, 18, "(null)");
+        return;
+    }
+
+    const uint8_t *b = (const uint8_t *)addr;
+    snprintf(out, 18, "%02X:%02X:%02X:%02X:%02X:%02X",
+             b[0], b[1], b[2], b[3], b[4], b[5]);
+}
+
+static int hook_sniff_allowed(const void *addr)
+{
+    sniff_allowed_fn_t orig = g_orig_sniff_allowed;
+    if (!orig) {
+        LOGE("sniff_diag: original BTM_is_sniff_allowed_for stub unavailable");
+        return 0;
+    }
+
+    int result = orig(addr);
+    char raw[18];
+    sniff_diag_format_addr(addr, raw);
+    LOGI("sniff_diag: BTM_is_sniff_allowed_for addr=%s result=%d",
+         raw, result);
+    return result;
+}
+
+static int hook_interop_addr_name(const char *rule, const void *addr)
+{
+    interop_addr_name_fn_t orig = g_orig_interop_addr_name;
+    if (!orig) {
+        LOGE("sniff_diag: original interop_mtk_match_addr_name stub unavailable");
+        return 0;
+    }
+
+    int result = orig(rule, addr);
+    if (rule && strcmp(rule, "MtkPmDoNotEnterSniff") == 0) {
+        char raw[18];
+        sniff_diag_format_addr(addr, raw);
+        LOGI("sniff_diag: interop rule=%s addr=%s result=%d",
+             rule, raw, result);
+    }
+    return result;
+}
+
+/* Publish the trampoline before redirecting the entry point. */
+static int install_observational_hook(uint8_t *fn, void *hook_fn,
+                                      void **orig_stub_out)
+{
+    void *stub = alloc_orig_stub(fn);
+    if (!stub) return -1;
+
+    *orig_stub_out = stub;
+    if (patch_fn(fn, hook_fn) != 0) {
+        *orig_stub_out = NULL;
+        munmap(stub, 64);
+        return -1;
+    }
+    return 0;
+}
+
+static void install_sniff_diag_hooks(const char *libname)
+{
+    if (!g_sniff_allowed_hooked) {
+        uint8_t *fn = (uint8_t *)find_exported_sym(
+            libname, "_Z24BTM_is_sniff_allowed_forRK10RawAddress");
+
+        if (!fn) {
+            LOGI("sniff_diag: BTM_is_sniff_allowed_for not exported by %s",
+                 libname);
+        } else if (install_observational_hook(
+                       fn, (void *)hook_sniff_allowed,
+                       (void **)&g_orig_sniff_allowed) == 0) {
+            g_sniff_allowed_hooked = 1;
+            LOGI("sniff_diag: hooked BTM_is_sniff_allowed_for @ %p", (void *)fn);
+        } else {
+            LOGE("sniff_diag: failed to hook BTM_is_sniff_allowed_for @ %p",
+                 (void *)fn);
+        }
+    }
+
+    if (!g_interop_addr_name_hooked) {
+        uint8_t *fn = (uint8_t *)find_exported_sym(
+            libname, "_Z27interop_mtk_match_addr_namePKcPK10RawAddress");
+
+        if (!fn) {
+            LOGI("sniff_diag: interop_mtk_match_addr_name not exported by %s",
+                 libname);
+        } else if (install_observational_hook(
+                       fn, (void *)hook_interop_addr_name,
+                       (void **)&g_orig_interop_addr_name) == 0) {
+            g_interop_addr_name_hooked = 1;
+            LOGI("sniff_diag: hooked interop_mtk_match_addr_name @ %p",
+                 (void *)fn);
+        } else {
+            LOGE("sniff_diag: failed to hook interop_mtk_match_addr_name @ %p",
+                 (void *)fn);
+        }
+    }
+}
+
 /* ── BT stack ready notification ── */
 
 void write_bt_addr(void);  /* defined in btaddr.c */
@@ -439,6 +559,7 @@ static void try_install_hooks(const char *orig_lib, int *n_cod, int *n_bond, int
             if (*n_mode) LOGI("install_hooks: Mode-Change target found in fallback lib %s", lib);
         }
     }
+    install_sniff_diag_hooks(orig_lib);
 }
 
 /*
